@@ -1,4 +1,4 @@
-# 🏏 Cricket Win-Probability Lakehouse
+# Cricket Win-Probability Lakehouse
 
 **An end-to-end big data platform that turns ball-by-ball cricket data into live win probabilities and a
 validated player-impact metric (Win Probability Added).**
@@ -357,9 +357,9 @@ make lint
 
 ## Limitations and next steps
 
-- The headline results and the WPA validation use simulated data: plausible T20 cricket, but not calibrated to
-  real leagues. The real-data profile runs the same pipeline on real matches, but real players have no ground
-  truth, so WPA can't be validated there.
+- The WPA validation uses the simulated league: plausible T20 cricket, but not calibrated to real leagues. The same
+  pipeline runs on the real matches, but real players have no known true skill to compare with, so WPA can't be
+  validated there.
 - Spark runs in local mode. The same jobs would run on Databricks, EMR or Dataproc by pointing paths at object
   storage.
 - The live feed uses a file-based inbox. In production it would be Kafka, and only the `readStream` source line
