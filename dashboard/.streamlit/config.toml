@@ -1,0 +1,51 @@
+[client]
+toolbarMode = "minimal"
+
+# The look: warm paper, ink text, a sage sidebar and lilac table headers, with a dark version of the same.
+# Chart colours are a checked set (colour-blind safe, in this fixed order). The charts use three; Streamlit needs ten, or
+# it drops them all, so the rest are grey.
+[theme]
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap, sans-serif"
+headingFont = "Newsreader:https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap, serif"
+baseFontSize = 15
+headingFontSizes = ["34px", "24px", "20px"]
+headingFontWeights = [600, 600, 600]
+metricValueFontSize = "24px"
+metricValueFontWeight = 500
+baseRadius = "8px"
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.light]
+primaryColor = "#1f5fa8"
+linkColor = "#1f5fa8"
+backgroundColor = "#faf8f5"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1b1a17"
+grayTextColor = "#5b5750"
+borderColor = "#e7e2da"
+dataframeBorderColor = "#e7e2da"
+dataframeHeaderBackgroundColor = "#eeeaf6"
+chartCategoricalColors = ["#2a78d6", "#eb6834", "#1baf7a", "#8c877e", "#8c877e", "#8c877e", "#8c877e", "#8c877e", "#8c877e", "#8c877e"]
+
+[theme.light.sidebar]
+backgroundColor = "#e6efe8"
+secondaryBackgroundColor = "#ffffff"
+borderColor = "#d3e1d7"
+
+[theme.dark]
+primaryColor = "#7fb2ec"
+linkColor = "#7fb2ec"
+backgroundColor = "#141613"
+secondaryBackgroundColor = "#1c1f1c"
+textColor = "#efece6"
+grayTextColor = "#bab5ab"
+borderColor = "#2e332d"
+dataframeBorderColor = "#2e332d"
+dataframeHeaderBackgroundColor = "#2a2735"
+chartCategoricalColors = ["#3987e5", "#d95926", "#199e70", "#8c877e", "#8c877e", "#8c877e", "#8c877e", "#8c877e", "#8c877e", "#8c877e"]
+
+[theme.dark.sidebar]
+backgroundColor = "#1a211c"
+secondaryBackgroundColor = "#141613"
+borderColor = "#2a342d"
