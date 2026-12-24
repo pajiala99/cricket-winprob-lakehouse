@@ -1,6 +1,6 @@
 """Player impact: who moved their side's chance of winning the most, and who did it under pressure."""
 
-import plotly.graph_objects as go
+import pandas as pd
 import streamlit as st
 import ui
 
@@ -40,21 +40,17 @@ with ui.card("table", "Every player this season"):
 check = ui.read_json(ui.CFG.models / "wpa_validation.json")
 if check and not check.get("skipped"):
     with ui.card("check", "Does impact find the players who really are better?",
-                 "The simulator gives every player a hidden skill, so the ranking can be checked against the truth. "
-                 "1.0 would be a perfect ranking and 0 no better than chance."):
+                 "The simulator gives every player a hidden skill, so each measure can be checked against the truth. "
+                 "1.00 would be a perfect ranking and 0 no better than chance."):
         bat, bowl = check["batting"], check["bowling"]
-        series = {"Impact per ball": {"Batters": bat["wpa_per_ball_vs_true_skill"],
-                                      "Bowlers": bowl["wpa_per_ball_vs_true_skill"]},
-                  "Strike rate or economy": {"Batters": bat["strike_rate_vs_true_skill"],
-                                             "Bowlers": bowl["economy_vs_true_skill"]},
-                  "Wickets per ball": {"Bowlers": bowl["wickets_per_ball_vs_true_skill"]}}
-        fig = go.Figure([
-            go.Bar(name=name, x=list(v), y=list(v.values()), width=0.2, text=[f"{r:.2f}" for r in v.values()],
-                   textposition="outside", hovertemplate=name + ", %{x}: %{y:.2f}<extra></extra>")
-            for name, v in series.items()])
-        fig = ui.lay_out(fig, height=300)
-        fig.update_yaxes(range=[0, 1.05], tickvals=[0, 0.5, 1])
-        ui.show(fig)
+        scores = pd.DataFrame([("Impact per ball", "Batters", bat["wpa_per_ball_vs_true_skill"]),
+                               ("Strike rate", "Batters", bat["strike_rate_vs_true_skill"]),
+                               ("Impact per ball", "Bowlers", bowl["wpa_per_ball_vs_true_skill"]),
+                               ("Economy", "Bowlers", bowl["economy_vs_true_skill"]),
+                               ("Wickets per ball", "Bowlers", bowl["wickets_per_ball_vs_true_skill"])],
+                              columns=["measure", "who", "score"])
+        fig = ui.bars(scores.score, scores.measure, fmt="{:.2f}", notes=scores.who)
+        ui.show(fig.update_xaxes(range=[0, 1]))
         st.markdown(":gray[Under pressure, the ranking matches the hidden skill at "
                     f"{check['clutch_batting']['clutch_score_vs_true_clutch']:.2f} for batters and "
                     f"{check['clutch_bowling']['clutch_score_vs_true_clutch']:.2f} for bowlers.]")
