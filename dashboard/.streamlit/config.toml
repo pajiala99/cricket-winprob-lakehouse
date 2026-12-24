@@ -1,12 +1,15 @@
 [client]
 toolbarMode = "minimal"
 
+[server]
+enableStaticServing = true      # serves the two fonts in static/
+
 # The look: warm paper, ink text, a sage sidebar and lilac table headers, with a dark version of the same.
 # Chart colours are a checked set (colour-blind safe, in this fixed order). The charts use three; Streamlit needs ten, or
 # it drops them all, so the rest are grey.
 [theme]
-font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap, sans-serif"
-headingFont = "Newsreader:https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap, serif"
+font = "Inter, sans-serif"
+headingFont = "Newsreader, serif"
 baseFontSize = 15
 headingFontSizes = ["34px", "24px", "20px"]
 headingFontWeights = [600, 600, 600]
@@ -15,6 +18,17 @@ metricValueFontWeight = 500
 baseRadius = "8px"
 showWidgetBorder = true
 showSidebarBorder = true
+
+# The fonts come with the app. From the web they could arrive after the charts had measured their labels, which cut them off.
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/inter.woff2"
+weight = "100 900"
+
+[[theme.fontFaces]]
+family = "Newsreader"
+url = "app/static/newsreader.woff2"
+weight = "200 800"
 
 [theme.light]
 primaryColor = "#1f5fa8"
