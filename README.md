@@ -53,20 +53,25 @@ overs of a match, and 91% in the last five overs of a chase.
 
 ```mermaid
 flowchart TB
-    SRC["Real matches from Cricsheet,<br/>or a simulated league"] --> PACK["Pack thousands of small files<br/>into a few big ones"]
-    PACK -- "Structured Streaming" --> B[("Bronze<br/>matches as they arrived")]
-    B -- "MERGE" --> S[("Silver<br/>one row per ball")]
-    S --> DQ{{"Data checks:<br/>an error stops the run"}}
-    DQ --> F[("Gold<br/>the state of play<br/>after every ball")]
-    DQ --> M[("Gold<br/>points tables,<br/>grounds, seasons")]
-    F -- "train" --> T["Win-probability model<br/>XGBoost on Spark"]
-    T -- "score every ball" --> W[("Gold<br/>chance of winning,<br/>player impact")]
-    LIVE["Live feed<br/>one event per ball"] --> L["Live scorer<br/>same features, same model"]
-    T --> L
-    L --> LW[("Gold<br/>live chance of winning")]
-    W --> D["Dashboard"]
-    M --> D
-    LW --> D
+  subgraph clean ["Clean the data"]
+    direction LR
+    SRC["Match files<br/>real or<br/>simulated"] --> B[("<b>Bronze</b><br/>as they<br/>arrived")] -->|MERGE| S[("<b>Silver</b><br/>one row<br/>per ball")] --> DQ{{"Data checks:<br/>an error<br/>stops the run"}}
+  end
+  subgraph learn ["Learn, then score every ball"]
+    direction LR
+    F[("<b>Gold</b><br/>state of play<br/>after each ball")] --> T["XGBoost<br/>on Spark"] --> W[("<b>Gold</b><br/>chance of winning,<br/>player impact")]
+  end
+  subgraph live ["Follow a live match"]
+    direction LR
+    E["Live feed<br/>one event<br/>per ball"] --> L["Live scorer<br/>same features,<br/>same model"] --> LW[("<b>Gold</b><br/>live chance<br/>of winning")]
+  end
+  clean --> learn
+  learn -->|"the model"| live
+  learn --> D["<b>Dashboard</b>"]
+  live --> D
+  style clean fill:transparent,stroke:#8b949e
+  style learn fill:transparent,stroke:#8b949e
+  style live fill:transparent,stroke:#8b949e
 ```
 
 | Step | What happens |
@@ -173,7 +178,7 @@ A replay uses each ground's usual score as it stands today, so its percentages d
 <details>
 <summary><b>Model card</b></summary>
 
-| | |
+| The model | In short |
 |---|---|
 | **Predicts** | The chance that the batting side wins, after every ball of a 20-over match, men's or women's |
 | **Model** | XGBoost on Spark: 200 trees of depth 4, learning rate 0.1. 13 of the 16 inputs can only push the forecast one way. Chosen over logistic regression on log loss |
