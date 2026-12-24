@@ -22,7 +22,6 @@ from cricklake.ml.train import MODEL_DIR
 
 log = logging.getLogger("cricklake.impact")
 HIGH_LEVERAGE = 2.0
-MODEL_OUTPUT_COLS = ("features", "scaled_features", "rawPrediction", "probability", "prediction")
 
 
 def apply_terminal_states(df: DataFrame) -> DataFrame:
@@ -46,7 +45,7 @@ def apply_terminal_states(df: DataFrame) -> DataFrame:
 
 def score(model: PipelineModel, state: DataFrame) -> DataFrame:
     pred = model.transform(state).withColumn("model_win_prob", vector_to_array("probability").getItem(1))
-    return apply_terminal_states(pred.drop(*MODEL_OUTPUT_COLS))
+    return apply_terminal_states(pred.select(*state.columns, "model_win_prob"))
 
 
 def win_probability(spark: SparkSession, model: PipelineModel, state: DataFrame) -> DataFrame:

@@ -1,10 +1,11 @@
-"""Train the ball-by-ball win-probability model with Spark MLlib.
+"""Train the ball-by-ball win-probability model: XGBoost on Spark, against a logistic regression from MLlib.
 
 * Time-based split (train <= 2023, validate 2024, test 2025+): a match never spans two splits and the model
-  is always judged on seasons it has never seen.
-* Gradient-boosted trees versus a logistic-regression baseline; the champion is picked on validation log loss.
+  is always judged on seasons it has never seen. The champion is picked on validation log loss.
+* Trained and judged only on balls it is used for: the result is still open, and no rain rule rewrote the target.
 * Metrics that matter for probabilities, not just classification: log loss, Brier (skill) score and
   expected calibration error, plus AUC and accuracy for reference.
+* Metrics that matter for WPA: how often a single ball moves the forecast in a way that makes no sense (odd_moves).
 * A model card (JSON) records metrics, calibration, feature importances, data splits and hyperparameters.
 """
 
@@ -16,15 +17,16 @@ import time
 from datetime import UTC, datetime
 
 from pyspark.ml import Pipeline
-from pyspark.ml.classification import GBTClassifier, LogisticRegression
+from pyspark.ml.classification import LogisticRegression
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
-from pyspark.ml.feature import StandardScaler, VectorAssembler
+from pyspark.ml.feature import SQLTransformer, StandardScaler, VectorAssembler
 from pyspark.ml.functions import vector_to_array
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
+from xgboost.spark import SparkXGBClassifier
 
 from cricklake.config import get_settings
-from cricklake.pipelines.features import FEATURES, LABEL
+from cricklake.pipelines.features import DIRECTION, FEATURES, LABEL, ONE_INNINGS_ONLY
 
 log = logging.getLogger("cricklake.train")
 EPS = 1e-6
@@ -35,10 +37,52 @@ ROW_KEY = ("match_id", "innings_no", "delivery_no")
 def canonical_order(df: DataFrame, partitions: int) -> DataFrame:
     """Put every ball in the same partition and position, whatever the table's file layout or the core count.
 
-    GBT row subsampling and split binning sample partition by partition, so the same rows read in another order
-    (a rebuilt gold table, a machine with more or fewer cores) would otherwise train a different model.
+    Row subsampling and split binning work partition by partition, so the same rows read in another order (a rebuilt
+    gold table, a machine with more or fewer cores) would otherwise train a different model.
     """
     return df.repartition(partitions, "match_id").sortWithinPartitions(*ROW_KEY)
+
+
+def still_open() -> Column:
+    """The result is not known yet. Once a chase is over its forecast is pinned (impact.apply_terminal_states)."""
+    return (F.col("innings_no") == 1) | ((F.col("balls_remaining") > 0) & (F.col("wickets_in_hand") > 0)
+                                         & (F.col("runs_needed") > 0))
+
+
+def tree_model(hp: dict) -> Pipeline:
+    """Gradient-boosted trees that can only move the forecast the sensible way for each feature.
+
+    XGBoost and not MLlib's GBTClassifier, which gives its first tree full weight and only the later ones the learning
+    rate. That one tree's cut points turned into cliffs: a ball without a run could move the forecast by 59 points.
+    """
+    return Pipeline(stages=[SparkXGBClassifier(
+        features_col=FEATURES, label_col=LABEL, num_workers=hp["workers"], n_estimators=hp["n_estimators"],
+        max_depth=hp["max_depth"], learning_rate=hp["learning_rate"], subsample=hp["subsample"],
+        colsample_bynode=hp["colsample_bynode"], min_child_weight=hp["min_child_weight"], tree_method="hist",
+        monotone_constraints=DIRECTION, random_state=42, verbose_eval=False)])
+
+
+def baseline_model() -> Pipeline:
+    filled = {f: f"{f}_filled" for f in ONE_INNINGS_ONLY}        # a linear model cannot read blanks
+    fill = ", ".join(f"coalesce({f}, 0D) AS {name}" for f, name in filled.items())
+    return Pipeline(stages=[
+        SQLTransformer(statement=f"SELECT *, {fill} FROM __THIS__"),
+        VectorAssembler(inputCols=[filled.get(f, f) for f in FEATURES], outputCol="features"),
+        StandardScaler(inputCol="features", outputCol="scaled_features"),
+        LogisticRegression(labelCol=LABEL, featuresCol="scaled_features", maxIter=200, regParam=1e-4)])
+
+
+def feature_importance(model, name: str) -> list[dict]:
+    """Share of the model's work done by each feature, largest first."""
+    last = model.stages[-1]
+    if name == "xgboost":
+        gain = last.get_booster().get_score(importance_type="total_gain")
+        weights = [gain.get(f, 0.0) for f in FEATURES]
+    else:
+        weights = [abs(w) for w in last.coefficients.toArray()]
+    total = sum(weights) or 1.0
+    return sorted(({"feature": f, "importance": float(w / total)} for f, w in zip(FEATURES, weights, strict=True)),
+                  key=lambda d: -d["importance"])
 
 
 def with_win_prob(pred: DataFrame) -> DataFrame:
@@ -84,12 +128,45 @@ def by_progress(pred: DataFrame) -> list[dict]:
     return [{**r.asDict(), "overs": f"{r['stage'] * 5}-{r['stage'] * 5 + 5}"} for r in rows]
 
 
+def odd_moves(pred: DataFrame) -> dict:
+    """Balls that move the forecast in a way no cricket follower would accept, as a share of such balls, per innings.
+
+    boundaries_that_cost     a four or six that lowers the batting side's chance by 5 points or more
+    wickets_that_gained      a wicket, with no run completed, that raises it by 5 points or more
+    quiet_balls_that_jumped  no run, no wicket, five overs or more to go, and it still moves by 10 points or more
+
+    WPA pays players for each ball's change in win probability, so a model can score well overall and still be wrong
+    for WPA. Balls that end a chase are left out: those results are pinned.
+    """
+    seq = Window.partitionBy("match_id", "innings_no").orderBy("delivery_no")
+    boundary = (F.col("runs_batter") >= 4) & ~F.col("is_wicket")
+    wicket = F.col("is_wicket") & (F.col("runs_total") == 0)
+    quiet = (F.col("runs_total") == 0) & ~F.col("is_wicket") & (F.col("balls_remaining") >= 30)
+    moves = (pred.withColumn("move", F.col("win_prob") - F.lag("win_prob").over(seq))
+             .filter(F.col("move").isNotNull() & still_open()))
+
+    def share(which: Column, odd: Column) -> Column:
+        return F.avg(F.when(which, odd.cast("double")))
+
+    rows = moves.groupBy("innings_no").agg(
+        F.count(F.when(boundary, 1)).alias("boundaries"),
+        share(boundary, F.col("move") <= -0.05).alias("boundaries_that_cost"),
+        F.count(F.when(wicket, 1)).alias("wickets"),
+        share(wicket, F.col("move") >= 0.05).alias("wickets_that_gained"),
+        F.count(F.when(quiet, 1)).alias("quiet_balls"),
+        share(quiet, F.abs("move") >= 0.10).alias("quiet_balls_that_jumped"),
+    ).collect()
+    return {"chase" if r["innings_no"] == 2 else "first_innings":
+            {k: v for k, v in r.asDict().items() if k != "innings_no"} for r in sorted(rows, key=lambda r: r["innings_no"])}
+
+
 def run(spark: SparkSession) -> dict:
     cfg = get_settings()
-    hp = cfg["model"]["gbt"]
+    hp = cfg["model"]["xgboost"]
     data = (spark.read.format("delta").load(cfg.table("gold", "ball_state"))
-            .filter(F.col(LABEL).isNotNull())
-            .select(*FEATURES, LABEL, "split", "match_id", "match_date", "delivery_no")
+            .filter(F.col(LABEL).isNotNull() & ~F.col("is_revised") & still_open())
+            .select(*FEATURES, LABEL, "split", "match_id", "match_date", "delivery_no", "runs_batter", "runs_total",
+                    "is_wicket", "wickets_in_hand")
             .transform(lambda df: canonical_order(df, cfg["spark"]["shuffle_partitions"]))
             .persist())
     counts = {r["split"]: r["count"] for r in data.groupBy("split").count().collect()}
@@ -98,19 +175,14 @@ def run(spark: SparkSession) -> dict:
     train, valid, test = (data.filter(F.col("split") == s) for s in ("train", "valid", "test"))
     log.info("Training rows by split: %s", {k: f"{v:,}" for k, v in counts.items()})
 
-    assembler = VectorAssembler(inputCols=FEATURES, outputCol="features")
-    candidates = {
-        "gbt": Pipeline(stages=[assembler, GBTClassifier(
-            labelCol=LABEL, featuresCol="features", maxIter=hp["max_iter"], maxDepth=hp["max_depth"],
-            stepSize=hp["step_size"], subsamplingRate=hp["subsampling_rate"], seed=42)]),
-        "logistic_regression": Pipeline(stages=[
-            assembler, StandardScaler(inputCol="features", outputCol="scaled_features"),
-            LogisticRegression(labelCol=LABEL, featuresCol="scaled_features", maxIter=200, regParam=1e-4)]),
+    candidates = {   # one partition per XGBoost worker, so that Spark does not deal the rows out again
+        "xgboost": (tree_model(hp), canonical_order(train, hp["workers"])),
+        "logistic_regression": (baseline_model(), train),
     }
     fitted, report = {}, {}
-    for name, pipeline in candidates.items():
+    for name, (pipeline, rows) in candidates.items():
         started = time.time()
-        model = pipeline.fit(train)
+        model = pipeline.fit(rows)
         fitted[name] = model
         report[name] = {
             "train_seconds": round(time.time() - started, 1),
@@ -126,10 +198,6 @@ def run(spark: SparkSession) -> dict:
     cfg.models.mkdir(parents=True, exist_ok=True)
     best.write().overwrite().save(str(cfg.models / MODEL_DIR))
 
-    last = best.stages[-1]
-    weights = last.featureImportances.toArray() if champion == "gbt" else abs(last.coefficients.toArray())
-    importance = sorted(({"feature": f, "importance": float(w)} for f, w in zip(FEATURES, weights, strict=True)),
-                        key=lambda d: -d["importance"])
     card = {
         "model_name": "ball_by_ball_win_probability",
         "version": datetime.now(UTC).strftime("%Y%m%dT%H%M%S"),
@@ -141,7 +209,9 @@ def run(spark: SparkSession) -> dict:
         "hyperparameters": hp,
         "metrics": report,
         "test_by_match_progress": by_progress(with_win_prob(best.transform(test))),
-        "feature_importance": importance,
+        "odd_moves": {name: odd_moves(with_win_prob(best.transform(split)))
+                      for name, split in (("valid", valid), ("test", test))},
+        "feature_importance": feature_importance(best, champion),
     }
     (cfg.models / "model_card.json").write_text(json.dumps(card, indent=2, default=str))
     with open(cfg.models / "registry.jsonl", "a") as fh:
@@ -151,6 +221,8 @@ def run(spark: SparkSession) -> dict:
     data.unpersist()
     t = report[champion]["test"]
     log.info("Champion: %s -> saved to %s", champion, cfg.models / MODEL_DIR)
+    for innings, odd in card["odd_moves"]["test"].items():
+        log.info("Odd moves, %s: %s", innings, {k: f"{100 * v:.2f}%" for k, v in odd.items() if isinstance(v, float)})
     return {"champion": champion, "test_log_loss": round(t["log_loss"], 4), "test_brier": round(t["brier"], 4),
             "test_auc": round(t["auc"], 4), "test_ece": round(t["ece"], 4)}
 

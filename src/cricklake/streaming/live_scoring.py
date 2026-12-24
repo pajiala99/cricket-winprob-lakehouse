@@ -79,8 +79,14 @@ class LiveScorer:
         self.last_wp: dict[tuple[str, int], float] = {}
 
     def __call__(self, batch: DataFrame, batch_id: int) -> None:
-        if batch.isEmpty():
-            return
+        batch.persist()   # read several times below, and each read would run the stateful step again
+        try:
+            if not batch.isEmpty():
+                self.score_batch(batch, batch_id)
+        finally:
+            batch.unpersist()
+
+    def score_batch(self, batch: DataFrame, batch_id: int) -> None:
         enriched = (batch.join(F.broadcast(self.par), ["venue", "gender"], "left")
                     .withColumn("scheduled_overs", F.lit(20))
                     .withColumn("winner", F.lit(None).cast("string"))
@@ -124,8 +130,9 @@ class LiveScorer:
              .save(self.cfg.table("gold", "live_swing_alerts")))
 
         last = pdf.iloc[-1]
-        chase = (f" | need {int(last.target - last.cum_runs)} off {int(last.balls_remaining)}"
-                 if last.innings_no == 2 and last.target > 0 else "")
+        chase, short = "", int(last.target - last.cum_runs)
+        if last.innings_no == 2 and last.target > 0:
+            chase = f" | need {short} off {int(last.balls_remaining)}" if short > 0 else " | target reached"
         log.info("batch %d: %d balls | %s %d/%d (%d.%d ov)%s | %s win prob %.1f%% (%+.1f) | swings: %d",
                  batch_id, len(pdf), last.batting_team, last.cum_runs, last.cum_wickets, last.legal_balls // 6,
                  last.legal_balls % 6, chase, last.batting_team, 100 * last.win_prob, 100 * last.delta_wp, len(swings))

@@ -20,18 +20,29 @@ from cricklake.config import Settings, get_settings
 log = logging.getLogger("cricklake.features")
 
 FEATURES = [
-    "innings_no", "legal_balls", "balls_remaining", "cum_runs", "cum_wickets", "wickets_in_hand", "run_rate",
-    "runs_last_30", "wickets_last_30", "venue_par", "target", "runs_needed", "required_rate", "rate_gap",
-    "par_gap", "is_female",
+    "innings_no", "legal_balls", "balls_remaining", "cum_runs", "cum_wickets", "runs_last_30", "wickets_last_30",
+    "smoothed_run_rate", "venue_par", "is_female",
+    "par_pace_gap",                                                              # first innings only
+    "target", "runs_needed", "required_rate", "pace_gap", "target_gap",          # chase only
 ]
+# Which way a feature may move the batting side's forecast when nothing else changes: more runs never hurt, more wickets
+# never help. The trees are held to this, so noise in a few matches cannot teach them otherwise. The features left out
+# (innings, ground par, women's match) can go either way.
+DIRECTION = {
+    "legal_balls": -1, "balls_remaining": 1, "cum_runs": 1, "cum_wickets": -1, "runs_last_30": 1, "wickets_last_30": -1,
+    "smoothed_run_rate": 1, "par_pace_gap": 1, "target": -1, "runs_needed": -1, "required_rate": -1, "pace_gap": 1,
+    "target_gap": -1,
+}
+# Left blank in the innings where the question makes no sense. An in-range placeholder would be read as a real chase in
+# that state: 0 for "runs ahead of the pace" once marked every first innings as exactly on it.
+ONE_INNINGS_ONLY = ("par_pace_gap", "pace_gap", "target_gap")
 LABEL = "batting_team_won"
 DEFAULT_PAR = 160.0
 PAR_WINDOW = 20          # matches
 RECENT_WINDOW = 30       # deliveries
-# rate_gap of a first-innings ball. It must be a value no chase can take: with 0, the trees learned "exactly 0" as a
-# first-innings signal and read a chase exactly on the required rate as partly a first innings. A chase's rate gap is
-# at most 36, because the required rate is capped at 36 and the run rate is never negative.
-FIRST_INNINGS_RATE_GAP = 40.0
+# A plain run rate is wild early on: a four off the first ball is 24 an over, and trees that split on it learned to
+# distrust a good start. smoothed_run_rate counts this many overs at the ground's usual rate before the real ones.
+RATE_PRIOR_OVERS = 3
 
 IDENTITY = ["match_id", "match_date", "season_year", "event_name", "gender", "venue", "innings_no",
             "batting_team", "bowling_team", "winner", "result_type"]
@@ -87,10 +98,14 @@ def add_state_features(df: DataFrame) -> DataFrame:
                 F.lit(36.0)))
     return (
         df.withColumn("required_rate", F.when(inn2, rrr).otherwise(F.lit(-1.0)))
-        .withColumn("rate_gap", F.when(inn2, F.col("required_rate") - F.col("run_rate"))
-                    .otherwise(F.lit(FIRST_INNINGS_RATE_GAP)))
-        .withColumn("par_gap", F.when(inn2, F.col("target") - F.col("venue_par"))
-                    .otherwise(F.col("cum_runs") - F.col("venue_par") * F.col("legal_balls") / F.col("max_balls")))
+        .withColumn("smoothed_run_rate", (F.col("cum_runs") + F.col("venue_par") / 20 * RATE_PRIOR_OVERS) * 6
+                    / (F.col("legal_balls") + 6 * RATE_PRIOR_OVERS))
+        # runs ahead of the pace that the ground's usual score, or the target, asks for
+        .withColumn("par_pace_gap", F.when(~inn2, F.col("cum_runs") - F.col("venue_par") * F.col("legal_balls")
+                                           / F.col("max_balls")))
+        .withColumn("pace_gap", F.when(inn2, F.col("cum_runs") - F.col("target") * F.col("legal_balls")
+                                       / F.col("max_balls")))
+        .withColumn("target_gap", F.when(inn2, F.col("target") - F.col("venue_par")))
         .withColumn("is_female", F.coalesce((F.col("gender") == "female").cast("int"), F.lit(0)))
         .withColumn(LABEL, F.when(F.col("result_type").isin("no result", "draw") | F.col("winner").isNull(),
                                   F.lit(None).cast("int"))
@@ -111,7 +126,8 @@ def build_ball_state(spark: SparkSession, cfg: Settings) -> DataFrame:
         F.sum("runs_total").alias("first_innings_total"))
 
     base = (deliveries.drop("winner", "result_type")
-            .join(F.broadcast(matches.select("match_id", "winner", "result_type", "scheduled_overs")), "match_id")
+            .join(F.broadcast(matches.select("match_id", "winner", "result_type", "scheduled_overs",
+                                             F.col("method").isNotNull().alias("is_revised"))), "match_id")
             .join(F.broadcast(first_total), "match_id", "left")
             .join(F.broadcast(par.select("match_id", "venue_par")), "match_id", "left"))
 
@@ -119,7 +135,8 @@ def build_ball_state(spark: SparkSession, cfg: Settings) -> DataFrame:
     running = seq.rowsBetween(Window.unboundedPreceding, Window.currentRow)
     recent = seq.rowsBetween(-(RECENT_WINDOW - 1), Window.currentRow)
     wicket = F.col("is_wicket").cast("int")
-    context = ["target_runs", "target_overs", "scheduled_overs", "first_innings_total", "venue_par"]
+    # is_revised: the rain rule (or the umpires) set the result, so the recorded target was not known during the chase
+    context = ["target_runs", "target_overs", "scheduled_overs", "first_innings_total", "venue_par", "is_revised"]
     ball_cols = ["delivery_no", "over_no", "phase", "batter", "batter_id", "bowler", "bowler_id", "runs_batter",
                  "runs_total", "is_legal", "is_wicket", "is_four", "is_six", "bowler_wicket"]
 

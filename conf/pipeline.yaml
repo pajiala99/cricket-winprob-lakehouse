@@ -5,7 +5,7 @@ paths:
   landing: data/landing            # raw files exactly as downloaded / packed
   lakehouse: data/lakehouse        # Delta tables: bronze/ silver/ gold/ quality/
   checkpoints: data/checkpoints    # Structured Streaming checkpoints (exactly-once bookkeeping)
-  models: data/models              # trained Spark ML pipelines + model cards
+  models: data/models              # trained models + model cards
   stream_inbox: data/stream/inbox  # live ball-by-ball events land here (file-based "topic")
   runs: data/runs                  # orchestrator run reports
   ground_truth: data/ground_truth  # simulator-only latent player skills (never read by the pipeline)
@@ -31,12 +31,14 @@ model:
   train_until: "2023-12-31"        # time-based split: train on the past ...
   valid_until: "2024-12-31"        # ... tune/calibrate on the next season ...
                                    # ... and test on everything after (2025+)
-  negative_sample_fraction: 1.0
-  gbt:
-    max_iter: 80
-    max_depth: 6
-    step_size: 0.1
-    subsampling_rate: 0.8
+  xgboost:
+    n_estimators: 200
+    max_depth: 4
+    learning_rate: 0.1
+    subsample: 0.8
+    colsample_bynode: 0.4          # each split sees 6 of the 16 features, so no single one decides everything
+    min_child_weight: 1000         # roughly 5,000 balls a leaf, so none rests on a handful of matches
+    workers: 2                     # Spark tasks that train together; fixed, so every machine builds the same trees
 
 streaming:
   trigger_seconds: 2

@@ -8,6 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import pyspark
 from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 
@@ -25,8 +26,17 @@ def _ensure_java_home() -> None:
         os.environ["JAVA_HOME"] = str(Path(java).resolve().parent.parent)
 
 
+def _ignore_other_spark() -> None:
+    """A SPARK_HOME left over from another install would start that Spark, or fail, instead of the one pip installed."""
+    home = os.environ.get("SPARK_HOME")
+    if home and not any(Path(home, "jars").glob(f"spark-core_*-{pyspark.__version__}.jar")):
+        log.warning("Ignoring SPARK_HOME=%s: Spark %s is not there", home, pyspark.__version__)
+        del os.environ["SPARK_HOME"]
+
+
 def get_spark(app_suffix: str = "", extra_packages: list[str] | None = None) -> SparkSession:
     _ensure_java_home()
+    _ignore_other_spark()
     # Python workers must run the driver's interpreter; otherwise Spark picks whatever `python3` is on PATH
     os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
     os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
@@ -45,6 +55,8 @@ def get_spark(app_suffix: str = "", extra_packages: list[str] | None = None) -> 
         .config("spark.databricks.delta.optimizeWrite.enabled", "true")
         .config("spark.ui.showConsoleProgress", "false")
         .config("spark.sql.execution.arrow.pyspark.enabled", "true")
+        # XGBoost scores balls in Python. Over network sockets macOS ran out of buffers at 2 million rows and tasks died.
+        .config("spark.python.unix.domain.socket.enabled", str(os.name == "posix").lower())
         .config("spark.sql.streaming.stateStore.providerClass",
                 "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider")
     )

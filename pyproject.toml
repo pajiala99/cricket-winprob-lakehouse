@@ -16,12 +16,15 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "pyyaml>=6",
-    "streamlit>=1.40",
+    "xgboost>=3.0",
+    "scikit-learn>=1.5",       # xgboost.spark needs it
+    "streamlit>=1.63",
     "plotly>=5.24",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+charts = ["matplotlib>=3.9"]   # tools/match_chart.py
 
 [tool.setuptools.packages.find]
 where = ["src"]
