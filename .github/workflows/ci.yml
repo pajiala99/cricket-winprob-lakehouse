@@ -21,6 +21,6 @@ jobs:
       - name: Install
         run: uv pip install --system -e ".[dev]"
       - name: Lint
-        run: ruff check src tests dashboard orchestration
+        run: ruff check src tests dashboard orchestration tools
       - name: Unit, integration and parity tests (local Spark + Delta)
         run: pytest

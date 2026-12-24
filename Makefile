@@ -1,5 +1,6 @@
 PY ?= .venv/bin/python
 REAL := CRICKLAKE_CONFIG=conf/real.yaml
+MATCH ?= 1496938
 AIRFLOW_ENV := AIRFLOW_HOME=$(CURDIR)/.airflow AIRFLOW__CORE__DAGS_FOLDER=$(CURDIR)/orchestration/airflow/dags \
 	AIRFLOW__CORE__LOAD_EXAMPLES=False CRICKLAKE_HOME=$(CURDIR)
 
@@ -37,8 +38,8 @@ real-dashboard:
 real-live-score:  ## terminal 1: live scorer on the real-data lakehouse
 	$(REAL) $(PY) -m cricklake.streaming.live_scoring
 
-real-live-feed:   ## terminal 2: replay the latest real final ball by ball
-	$(REAL) $(PY) -m cricklake.streaming.live_feed --replay latest-final --interval 0.5
+real-live-feed:   ## terminal 2: replay a real match ball by ball (the 2025 Asia Cup final, or MATCH=<Cricsheet id>)
+	$(REAL) $(PY) -m cricklake.streaming.live_feed --replay $(MATCH) --interval 0.5
 
 airflow-setup:    ## separate Airflow 3 environment (pinned by Airflow's official constraints)
 	uv venv --python 3.11 .venv-airflow
@@ -53,7 +54,7 @@ test:
 	$(PY) -m pytest
 
 lint:
-	$(PY) -m ruff check src tests dashboard orchestration
+	$(PY) -m ruff check src tests dashboard orchestration tools
 
 clean:
 	rm -rf data/lakehouse data/checkpoints data/landing/packed data/landing/rejected data/models data/stream
