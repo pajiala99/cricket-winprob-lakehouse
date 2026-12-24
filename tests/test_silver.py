@@ -21,14 +21,24 @@ def test_silver_explodes_every_ball(spark, lakehouse):
     assert worst <= 121
 
 
-def test_venue_names_are_normalised(spark):
-    df = spark.createDataFrame([("Patiala Stadium, Patiala", "Patiala"), ("Shimla Oval", "Shimla")], ["venue", "city"])
-    raw = df.select(F.struct(F.col("venue"), F.col("city")).alias("info"))
-    out = raw.select(
-        F.when(F.col("info.city").isNotNull() & F.trim("info.venue").endswith(F.concat(F.lit(", "), F.col("info.city"))),
-               F.expr("substring(trim(info.venue), 1, length(trim(info.venue)) - length(info.city) - 2)"))
-        .otherwise(F.trim("info.venue")).alias("venue")).collect()
-    assert [r.venue for r in out] == ["Patiala Stadium", "Shimla Oval"]
+def test_one_name_per_ground(spark):
+    """A city, a sponsor or a full stop doesn't split a ground, and two cities' grounds of one name stay apart."""
+    expected = [("Patiala Stadium, Patiala", "Patiala", "Patiala Stadium"), ("Shimla Oval", "Shimla", "Shimla Oval"),
+                ("M.Chinnaswamy Stadium", "Bengaluru", "M Chinnaswamy Stadium"),
+                ("Feroz Shah Kotla", None, "Arun Jaitley Stadium"),
+                ("County Ground", "Bristol", "County Ground, Bristol"),
+                ("County Ground, Derby", "Derby", "County Ground, Derby"),
+                ("National Stadium, Karachi", "Karachi", "National Stadium, Karachi"),
+                ("National Stadium", "Hamilton", "Bermuda National Stadium")]
+    rows = spark.createDataFrame(expected, "venue string, city string, ground string")
+    named = rows.select("ground", silver.ground_name(F.col("venue"), F.col("city")).alias("named")).collect()
+    assert [r.named for r in named] == [r.ground for r in named]
+
+
+def test_names_file_gives_each_name_one_meaning():
+    for kind in ("grounds", "competitions"):
+        others = [other for listed in silver.NAMES[kind].values() for other in listed]
+        assert len(others) == len(set(others)) and not set(others) & set(silver.NAMES[kind])
 
 
 def test_revision_replaces_match_atomically(spark, tmp_path, lakehouse):

@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import logging
 
+import yaml
 from delta.tables import DeltaTable
-from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
-from cricklake.config import Settings, get_settings
+from cricklake.config import PROJECT_ROOT, Settings, get_settings
 
 log = logging.getLogger("cricklake.silver")
+
+NAMES = yaml.safe_load((PROJECT_ROOT / "conf" / "names.yaml").read_text())
 
 NOT_BOWLER_WICKETS = ("run out", "retired hurt", "retired out", "obstructing the field")
 
@@ -38,10 +41,23 @@ def load_aliases(spark: SparkSession, cfg: Settings) -> DataFrame | None:
     return spark.read.format("delta").load(cfg.table("silver", "team_aliases"))
 
 
+def one_name(column: Column, kind: str) -> Column:
+    """Swap the other names a ground or a competition goes by for the one used here."""
+    pairs = [(other, name) for name, others in NAMES[kind].items() for other in others]
+    return F.coalesce(F.try_element_at(F.create_map(*(F.lit(text) for pair in pairs for text in pair)), column), column)
+
+
+def ground_name(venue: Column, city: Column) -> Column:
+    """"X Stadium, City" and "X Stadium" are the same ground, unless several cities have a ground of that name."""
+    venue = F.trim(venue)
+    plain = F.when(venue.endswith(F.concat(F.lit(", "), city)),
+                   venue.substr(F.lit(1), F.length(venue) - F.length(city) - 2)).otherwise(venue)
+    plain = F.when(plain.isin(NAMES["shared_ground_names"]), F.concat_ws(", ", plain, city)).otherwise(plain)
+    return one_name(plain, "grounds")
+
+
 def conform_matches(df: DataFrame, aliases: DataFrame | None) -> DataFrame:
     """Flatten match-level info and normalise messy fields. Keeps raw innings for the ball explode."""
-    venue = F.trim(F.col("info.venue"))
-    city = F.col("info.city")
     outcome = F.col("info.outcome")
     m = df.select(
         "match_id",
@@ -52,7 +68,7 @@ def conform_matches(df: DataFrame, aliases: DataFrame | None) -> DataFrame:
         F.col("info.season").alias("season"),
         F.expr("try_cast(substring(info.season, 1, 4) AS INT)").alias("season_year"),
         # some real internationals carry no series name; a NULL key would break joins and uniqueness downstream
-        F.coalesce(F.col("info.event.name"),
+        F.coalesce(one_name(F.col("info.event.name"), "competitions"),
                    F.concat(F.initcap("info.team_type"), F.lit(" "), F.col("info.match_type"), F.lit(" (no event name)")),
                    F.lit("Unnamed event")).alias("event_name"),
         F.col("info.event.match_number").alias("match_number"),
@@ -62,11 +78,8 @@ def conform_matches(df: DataFrame, aliases: DataFrame | None) -> DataFrame:
         F.col("info.team_type").alias("team_type"),
         F.coalesce(F.col("info.balls_per_over"), F.lit(6)).alias("balls_per_over"),
         F.col("info.overs").alias("scheduled_overs"),
-        # "X Stadium, City" and "X Stadium" are the same ground
-        F.when(city.isNotNull() & venue.endswith(F.concat(F.lit(", "), city)),
-               F.expr("substring(trim(info.venue), 1, length(trim(info.venue)) - length(info.city) - 2)"))
-        .otherwise(venue).alias("venue"),
-        city.alias("city"),
+        ground_name(F.col("info.venue"), F.col("info.city")).alias("venue"),
+        F.col("info.city").alias("city"),
         F.try_element_at(F.col("info.teams"), F.lit(1)).alias("team_1"),
         F.try_element_at(F.col("info.teams"), F.lit(2)).alias("team_2"),
         F.col("info.toss.winner").alias("toss_winner"),
