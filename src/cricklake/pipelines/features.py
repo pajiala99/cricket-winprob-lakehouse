@@ -44,7 +44,7 @@ RECENT_WINDOW = 30       # deliveries
 # distrust a good start. smoothed_run_rate counts this many overs at the ground's usual rate before the real ones.
 RATE_PRIOR_OVERS = 3
 
-IDENTITY = ["match_id", "match_date", "season_year", "event_name", "gender", "venue", "innings_no",
+IDENTITY = ["match_id", "match_date", "season", "season_year", "event_name", "gender", "venue", "innings_no",
             "batting_team", "bowling_team", "winner", "result_type"]
 
 
@@ -53,22 +53,37 @@ def overs_to_balls(col):
     return (F.floor(col) * 6 + F.round((col - F.floor(col)) * 10)).cast("int")
 
 
+def name_seasons(matches: DataFrame) -> DataFrame:
+    """Name every season after the year it was played in: the IPL filed under 2009/10 was the IPL of 2010.
+
+    Its first four characters alone would put it in one table with the IPL of 2009. A season over New Year keeps both
+    years (2011/12), and so do two of one competition in the same year.
+    """
+    season = Window.partitionBy("event_name", "gender", "season")
+    first, last = (F.year(day("match_date").over(season)) for day in (F.min, F.max))
+    same_year = Window.partitionBy("event_name", "gender", "_year")
+    alone = F.size(F.collect_set("season").over(same_year)) == 1
+    return (matches.withColumn("_year", F.when(first == last, first).cast("string"))
+            .withColumn("season", F.when(alone & F.col("_year").isNotNull(), F.col("_year")).otherwise(F.col("season")))
+            .drop("_year"))
+
+
 def venue_par(matches: DataFrame, deliveries: DataFrame) -> DataFrame:
     """As-of par score: mean first-innings total of the previous 20 completed innings at the venue.
 
     Strictly uses matches *before* the current one (rowsBetween(-20, -1)) so no future data leaks in.
     """
     first = (deliveries.filter("innings_no = 1").groupBy("match_id")
-             .agg(F.sum("runs_total").alias("first_innings_runs"), F.max("legal_ball_no").alias("first_innings_balls")))
-    wickets = deliveries.filter("innings_no = 1").groupBy("match_id").agg(
-        F.sum(F.col("is_wicket").cast("int")).alias("first_innings_wickets"))
-    m = (matches.select("match_id", "match_date", "venue", "gender", "event_name")
-         .join(first, "match_id", "left").join(wickets, "match_id", "left"))
-    complete = (F.col("first_innings_balls") >= 114) | (F.col("first_innings_wickets") >= 10)
+             .agg(F.sum("runs_total").alias("first_innings_runs"), F.max("legal_ball_no").alias("first_innings_balls"),
+                  F.sum("wickets").alias("first_innings_wickets")))
+    m = (matches.select("match_id", "match_date", "venue", "gender", "event_name", "scheduled_overs")
+         .join(first, "match_id", "left"))
+    complete = (F.coalesce("scheduled_overs", F.lit(20)) == 20) & (
+        (F.col("first_innings_balls") >= 114) | (F.col("first_innings_wickets") >= 10))
     runs = F.when(complete, F.col("first_innings_runs"))
     order = ["match_date", "match_id"]
     w_venue = Window.partitionBy("venue", "gender").orderBy(*order).rowsBetween(-PAR_WINDOW, -1)
-    w_event = Window.partitionBy("event_name").orderBy(*order).rowsBetween(-3 * PAR_WINDOW, -1)
+    w_event = Window.partitionBy("event_name", "gender").orderBy(*order).rowsBetween(-3 * PAR_WINDOW, -1)
     return (m.withColumn("_runs", runs)
             .withColumn("venue_avg", F.avg("_runs").over(w_venue))
             .withColumn("venue_n", F.count("_runs").over(w_venue))
@@ -100,12 +115,11 @@ def add_state_features(df: DataFrame) -> DataFrame:
         df.withColumn("required_rate", F.when(inn2, rrr).otherwise(F.lit(-1.0)))
         .withColumn("smoothed_run_rate", (F.col("cum_runs") + F.col("venue_par") / 20 * RATE_PRIOR_OVERS) * 6
                     / (F.col("legal_balls") + 6 * RATE_PRIOR_OVERS))
-        # runs ahead of the pace that the ground's usual score, or the target, asks for
-        .withColumn("par_pace_gap", F.when(~inn2, F.col("cum_runs") - F.col("venue_par") * F.col("legal_balls")
-                                           / F.col("max_balls")))
+        # runs ahead of the pace that the ground's usual score (made in 20 overs), or the target, asks for
+        .withColumn("par_pace_gap", F.when(~inn2, F.col("cum_runs") - F.col("venue_par") * F.col("legal_balls") / 120))
         .withColumn("pace_gap", F.when(inn2, F.col("cum_runs") - F.col("target") * F.col("legal_balls")
                                        / F.col("max_balls")))
-        .withColumn("target_gap", F.when(inn2, F.col("target") - F.col("venue_par")))
+        .withColumn("target_gap", F.when(inn2, F.col("target") - F.col("venue_par") * F.col("max_balls") / 120))
         .withColumn("is_female", F.coalesce((F.col("gender") == "female").cast("int"), F.lit(0)))
         .withColumn(LABEL, F.when(F.col("result_type").isin("no result", "draw") | F.col("winner").isNull(),
                                   F.lit(None).cast("int"))
@@ -115,48 +129,51 @@ def add_state_features(df: DataFrame) -> DataFrame:
 
 def build_ball_state(spark: SparkSession, cfg: Settings) -> DataFrame:
     types = cfg["model"]["match_types"]
-    # standard 20-over, 6-ball-over cricket only (real data also holds formats like The Hundred)
-    matches = (spark.read.format("delta").load(cfg.table("silver", "matches"))
+    # Twenty20 with six-ball overs only (real data also holds formats like The Hundred), shortened by rain or not
+    matches = (name_seasons(spark.read.format("delta").load(cfg.table("silver", "matches")))
                .filter(F.col("match_type").isin(types) & (F.col("balls_per_over") == 6)
-                       & (F.coalesce(F.col("scheduled_overs"), F.lit(20)) == 20)))
+                       & (F.coalesce(F.col("scheduled_overs"), F.lit(20)) <= 20)))
     deliveries = (spark.read.format("delta").load(cfg.table("silver", "deliveries"))
                   .filter(F.col("match_type").isin(types) & ~F.col("is_super_over") & F.col("innings_no").isin(1, 2)))
     par = venue_par(matches, deliveries)
     first_total = deliveries.filter("innings_no = 1").groupBy("match_id").agg(
         F.sum("runs_total").alias("first_innings_total"))
 
-    base = (deliveries.drop("winner", "result_type")
-            .join(F.broadcast(matches.select("match_id", "winner", "result_type", "scheduled_overs",
-                                             F.col("method").isNotNull().alias("is_revised"))), "match_id")
+    awarded = F.coalesce(F.col("method") == "Awarded", F.lit(False))
+    base = (deliveries
+            .join(F.broadcast(matches.select("match_id", "season", "winner", "result_type", "scheduled_overs",
+                                             F.col("method").isNotNull().alias("is_revised"),
+                                             (F.col("result_type").isin("win", "tie") & ~awarded).alias("played_out"))),
+                  "match_id")
             .join(F.broadcast(first_total), "match_id", "left")
             .join(F.broadcast(par.select("match_id", "venue_par")), "match_id", "left"))
 
     seq = Window.partitionBy("match_id", "innings_no").orderBy("delivery_no")
     running = seq.rowsBetween(Window.unboundedPreceding, Window.currentRow)
     recent = seq.rowsBetween(-(RECENT_WINDOW - 1), Window.currentRow)
-    wicket = F.col("is_wicket").cast("int")
     # is_revised: the rain rule (or the umpires) set the result, so the recorded target was not known during the chase
     context = ["target_runs", "target_overs", "scheduled_overs", "first_innings_total", "venue_par", "is_revised"]
-    ball_cols = ["delivery_no", "over_no", "phase", "batter", "batter_id", "bowler", "bowler_id", "runs_batter",
-                 "runs_total", "is_legal", "is_wicket", "is_four", "is_six", "bowler_wicket"]
+    counts = ["runs_batter", "runs_total", "runs_conceded", "wickets"]
+    flags = ["is_legal", "is_faced", "is_wicket", "is_four", "is_six", "bowler_wicket"]
+    ball_cols = ["delivery_no", "over_no", "phase", "batter", "batter_id", "bowler", "bowler_id", *counts, *flags]
 
     balls = base.select(
         *IDENTITY, *context, *ball_cols,
         F.sum("runs_total").over(running).cast("int").alias("cum_runs"),
-        F.least(F.sum(wicket).over(running), F.lit(10)).cast("int").alias("cum_wickets"),
+        F.least(F.sum("wickets").over(running), F.lit(10)).cast("int").alias("cum_wickets"),
         F.col("legal_ball_no").cast("int").alias("legal_balls"),
         F.sum("runs_total").over(recent).cast("int").alias("runs_last_30"),
-        F.sum(wicket).over(recent).cast("int").alias("wickets_last_30"),
-        (F.col("delivery_no") == F.max("delivery_no").over(Window.partitionBy("match_id", "innings_no")))
-        .alias("is_innings_end"),
+        F.sum("wickets").over(recent).cast("int").alias("wickets_last_30"),
+        # the ball after which the result was known: the last of the chase, unless the match was given up or awarded
+        (F.col("played_out") & (F.col("innings_no") == 2) & F.lead("delivery_no").over(seq).isNull())
+        .alias("is_match_end"),
     )
     starts = base.filter("delivery_no = 1").select(
         *IDENTITY, *context,
         F.lit(0).alias("delivery_no"), F.lit(0).alias("over_no"), F.lit("start").alias("phase"),
-        F.lit(False).alias("is_innings_end"),
         *[F.lit(None).cast("string").alias(c) for c in ("batter", "batter_id", "bowler", "bowler_id")],
-        F.lit(0).alias("runs_batter"), F.lit(0).alias("runs_total"),
-        *[F.lit(False).alias(c) for c in ("is_legal", "is_wicket", "is_four", "is_six", "bowler_wicket")],
+        *[F.lit(0).alias(c) for c in counts],
+        *[F.lit(False).alias(c) for c in (*flags, "is_match_end")],
         *[F.lit(0).alias(c) for c in ("cum_runs", "cum_wickets", "legal_balls", "runs_last_30", "wickets_last_30")],
     )
     model_cfg = cfg["model"]

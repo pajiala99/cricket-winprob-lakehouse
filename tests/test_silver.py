@@ -3,7 +3,7 @@ import copy
 from pyspark.sql import functions as F
 
 from cricklake.pipelines import silver
-from tests.conftest import bronze_frame
+from tests.conftest import bronze_frame, make_settings
 
 
 def _balls(doc):
@@ -16,9 +16,56 @@ def test_silver_explodes_every_ball(spark, lakehouse):
     assert deliveries.count() == sum(_balls(d) for d in docs)
     matches = spark.read.format("delta").load(cfg.table("silver", "matches"))
     assert matches.count() == len(docs)
-    # ball order is stable and legal-ball counters never exceed the over limit (+1 for a miscount)
-    worst = deliveries.groupBy("match_id", "innings_no").agg(F.max("legal_ball_no").alias("n")).agg(F.max("n")).first()[0]
-    assert worst <= 121
+    assert deliveries.filter("NOT is_super_over").agg(F.max("legal_ball_no")).first()[0] == 120
+
+
+def ball(batter="A", bowler="Z", bat=0, wickets=(), **extras) -> dict:
+    more = sum(v for k, v in extras.items() if k != "non_boundary")
+    runs = {"batter": bat, "extras": more, "total": bat + more, "non_boundary": extras.pop("non_boundary", None)}
+    return {"batter": batter, "bowler": bowler, "non_striker": "B", "runs": runs, "extras": extras,
+            "wickets": [{"kind": kind, "player_out": who} for kind, who in wickets]}
+
+
+def scorecard(match_id: str, *innings: dict, outcome: dict, day="2025-05-01", season="2025", **info) -> dict:
+    event = {"name": info.pop("event", "Test Cup"), "group": info.pop("group", None)}
+    return {"match_id": match_id, "meta": {"revision": 1}, "innings": list(innings), "info": {
+        "teams": ["North", "South"], "dates": [day], "season": season, "event": event, "gender": "male",
+        "venue": "Oval", "match_type": "T20", "team_type": "club", "balls_per_over": 6, "overs": 20, "outcome": outcome,
+        "registry": {"people": {who: who.lower() for who in "ABCZ"}}, **info}}
+
+
+def test_scores_follow_the_laws(spark, tmp_path):
+    """The small print that a plain count gets wrong, each case taken from a real scorecard."""
+    first = {"team": "North", "penalty_runs": {"post": 5}, "overs": [
+        {"over": 0, "deliveries": [ball(bat=6), ball(bat=6, non_boundary=True), ball(noballs=1), ball(wides=2),
+                                   ball(legbyes=4), ball(wickets=[("retired hurt", "A")]), ball("C"), ball("C"),
+                                   ball("C", bat=1)]},
+        {"over": 1, "deliveries": [ball("C", wickets=[("run out", "C"), ("retired out", "B")]),
+                                   ball(wickets=[("bowled", "A")])]}]}
+    chase = {"team": "South", "target": {"overs": 15, "runs": 26}, "overs": [{"over": 0, "deliveries": [ball(bat=4)]}]}
+    pakistan = {"event": "Pakistan Super League", "season": "2020/21"}
+    docs = [scorecard("1", first, chase, outcome={"winner": "North", "by": {"runs": 21}}),
+            scorecard("2", first, chase, outcome={"winner": "North", "method": "D/L"}, day="2021-03-01", **pakistan),
+            scorecard("3", first, outcome={"result": "tie", "bowl_out": "South"}, day="2020-11-17", overs=50, **pakistan)]
+    cfg = make_settings(tmp_path)
+    silver.process_batch(bronze_frame(spark, docs, tmp_path / "batch.ndjson"), 0, cfg, aliases=None)
+
+    matches = {m.match_id: m for m in spark.read.format("delta").load(cfg.table("silver", "matches")).collect()}
+    # both sides knew about the 15 overs, unless the rain rule was used, and no T20 has 50, whatever the file says
+    assert [matches[i].scheduled_overs for i in "123"] == [15, 20, 20]
+    # a tournament that stopped for months is one season again
+    assert [matches[i].season for i in "123"] == ["2025", "2021", "2020"]
+    # a bowl-out has a winner, as in India against Pakistan in 2007
+    assert matches["3"].winner == "South"
+
+    balls = (spark.read.format("delta").load(cfg.table("silver", "deliveries"))
+             .filter("match_id = '1' AND innings_no = 1").orderBy("delivery_no").toPandas())
+    assert list(balls.legal_ball_no) == [1, 2, 2, 2, 3, 4, 5, 6, 6, 7, 8]    # a seventh ball adds nothing
+    assert list(balls.wickets) == [0] * 9 + [2, 1]                           # retired hurt is not out
+    assert list(balls.wicket_kind.dropna()) == ["run out", "bowled"] and balls.bowler_wicket.sum() == 1
+    assert balls.runs_total.sum() == 25 and balls.penalty.sum() == 5         # the target was 26
+    assert balls.runs_conceded.sum() == 16                                   # leg byes and penalty runs are nobody's
+    assert balls.is_faced.sum() == 10 and balls.is_six.sum() == 1            # a no-ball is faced, a run six is no boundary
 
 
 def test_one_name_per_ground(spark):

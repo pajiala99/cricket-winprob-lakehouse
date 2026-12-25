@@ -24,7 +24,10 @@ log = logging.getLogger("cricklake.silver")
 
 NAMES = yaml.safe_load((PROJECT_ROOT / "conf" / "names.yaml").read_text())
 
-NOT_BOWLER_WICKETS = ("run out", "retired hurt", "retired out", "obstructing the field")
+# Listed with the wickets in the source, but a batter who goes off hurt is not out and may come back.
+NOT_OUT = ("retired hurt", "retired not out")
+NOT_BOWLER_WICKETS = ("run out", "retired out", "obstructing the field", "handled the ball", "hit the ball twice",
+                      "timed out")
 
 
 def _slug(col):
@@ -56,35 +59,70 @@ def ground_name(venue: Column, city: Column) -> Column:
     return one_name(plain, "grounds")
 
 
+def one_season(competition: Column, day: Column, season: Column) -> Column:
+    """Give a tournament that was interrupted for months one season again."""
+    for s in NAMES["seasons"]:
+        season = F.when((competition == s["competition"]) & day.between(F.lit(s["from"]), F.lit(s["to"])),
+                        F.lit(s["season"])).otherwise(season)
+    return season
+
+
+def penalty_runs(innings: Column, *when: str) -> Column:
+    """Penalty runs given before ("pre") or after ("post") an innings. They belong to no ball."""
+    return sum((F.coalesce(innings.getField("penalty_runs").getField(w), F.lit(0)) for w in when), F.lit(0))
+
+
+def overs_a_side() -> Column:
+    """How long the match was meant to be when it began.
+
+    Rain before the start shortens both innings, but the file says so only on the chase: it has fewer overs, and its
+    target is still one more than the first innings made. (Where the rain rule was used, the first innings had begun as
+    a full one.) Sixteen files give a T20 fifty overs.
+    """
+    first, chase = (F.try_element_at("innings", F.lit(n)) for n in (1, 2))
+    balls = F.flatten(F.transform(first.getField("overs"), lambda over: over.getField("deliveries")))
+    total = F.aggregate(balls, penalty_runs(first, "pre", "post"),
+                        lambda runs, ball: runs + ball.getField("runs").getField("total"))
+    full = F.when(F.col("info.match_type").isin("T20", "IT20"), F.least("info.overs", F.lit(20))) \
+            .otherwise(F.col("info.overs"))
+    short_for_both = (F.col("info.outcome.method").isNull()
+                      & (chase.getField("target").getField("runs") == total + 1))
+    return F.when(short_for_both, F.least(full, F.floor(chase.getField("target").getField("overs")).cast("int"))) \
+            .otherwise(full)
+
+
 def conform_matches(df: DataFrame, aliases: DataFrame | None) -> DataFrame:
     """Flatten match-level info and normalise messy fields. Keeps raw innings for the ball explode."""
     outcome = F.col("info.outcome")
+    match_date = F.try_to_timestamp(F.try_element_at(F.col("info.dates"), F.lit(1)), F.lit("yyyy-MM-dd")).cast("date")
+    # some real internationals carry no series name; a NULL key would break joins and uniqueness downstream
+    unnamed = F.concat(F.when(F.col("info.gender") == "female", "Women's ").otherwise("Men's "), F.col("info.team_type"),
+                       F.lit(" matches (no event name)"))
+    competition = F.coalesce(one_name(F.col("info.event.name"), "competitions"), unnamed, F.lit("Unnamed event"))
+    season = one_season(competition, match_date, F.col("info.season"))
     m = df.select(
         "match_id",
         F.coalesce(F.col("meta.revision"), F.lit(1)).alias("revision"),
         F.col("meta.data_version").alias("data_version"),
-        F.try_to_timestamp(F.try_element_at(F.col("info.dates"), F.lit(1)), F.lit("yyyy-MM-dd"))
-        .cast("date").alias("match_date"),
-        F.col("info.season").alias("season"),
-        F.expr("try_cast(substring(info.season, 1, 4) AS INT)").alias("season_year"),
-        # some real internationals carry no series name; a NULL key would break joins and uniqueness downstream
-        F.coalesce(one_name(F.col("info.event.name"), "competitions"),
-                   F.concat(F.initcap("info.team_type"), F.lit(" "), F.col("info.match_type"), F.lit(" (no event name)")),
-                   F.lit("Unnamed event")).alias("event_name"),
+        match_date.alias("match_date"),
+        season.alias("season"),
+        F.substring(season, 1, 4).try_cast("int").alias("season_year"),
+        competition.alias("event_name"),
         F.col("info.event.match_number").alias("match_number"),
+        F.col("info.event.group").alias("group_name"),
         F.col("info.event.stage").alias("stage"),
         F.col("info.gender").alias("gender"),
         F.col("info.match_type").alias("match_type"),
         F.col("info.team_type").alias("team_type"),
         F.coalesce(F.col("info.balls_per_over"), F.lit(6)).alias("balls_per_over"),
-        F.col("info.overs").alias("scheduled_overs"),
+        overs_a_side().alias("scheduled_overs"),
         ground_name(F.col("info.venue"), F.col("info.city")).alias("venue"),
         F.col("info.city").alias("city"),
         F.try_element_at(F.col("info.teams"), F.lit(1)).alias("team_1"),
         F.try_element_at(F.col("info.teams"), F.lit(2)).alias("team_2"),
         F.col("info.toss.winner").alias("toss_winner"),
         F.col("info.toss.decision").alias("toss_decision"),
-        F.coalesce(outcome.getField("winner"), outcome.getField("eliminator")).alias("winner"),
+        F.coalesce(*(outcome.getField(how) for how in ("winner", "eliminator", "bowl_out"))).alias("winner"),
         F.coalesce(outcome.getField("result"),
                    F.when(outcome.getField("winner").isNotNull(), F.lit("win"))).alias("result_type"),
         outcome.getField("by").getField("runs").alias("win_by_runs"),
@@ -124,19 +162,22 @@ def explode_deliveries(matches: DataFrame) -> DataFrame:
         F.coalesce(F.col("inn.super_over"), F.lit(False)).alias("is_super_over"),
         F.col("inn.target.runs").alias("target_runs"),
         F.col("inn.target.overs").alias("target_overs"),
+        penalty_runs(F.col("inn"), "pre").alias("penalty_before"),
+        penalty_runs(F.col("inn"), "post").alias("penalty_after"),
         F.explode("inn.overs").alias("ov"),
     )
     dl = ov.select("*", F.col("ov.over").alias("over_no"), F.posexplode("ov.deliveries").alias("ball_idx", "d"))
 
     wides = F.coalesce(F.col("d.extras.wides"), F.lit(0))
     noballs = F.coalesce(F.col("d.extras.noballs"), F.lit(0))
-    n_wickets = F.when(F.col("d.wickets").isNull(), F.lit(0)).otherwise(F.size("d.wickets"))
-    first_wicket = F.try_element_at(F.col("d.wickets"), F.lit(1))
+    wickets = F.filter("d.wickets", lambda w: ~w.getField("kind").isin(*NOT_OUT))
+    n_wickets = F.coalesce(F.array_size(wickets), F.lit(0))      # two, now and then: a run-out and a retirement
+    first_wicket = F.try_element_at(wickets, F.lit(1))
     balls = dl.select(
         *base, "innings_no", "is_super_over", "batting_team",
         F.when(F.col("batting_team") == F.col("team_1"), F.col("team_2")).otherwise(F.col("team_1"))
         .alias("bowling_team"),
-        "target_runs", "target_overs", "over_no", "ball_idx",
+        "target_runs", "target_overs", "penalty_before", "penalty_after", "over_no", "ball_idx",
         F.col("d.batter").alias("batter"),
         F.col("d.bowler").alias("bowler"),
         F.col("d.non_striker").alias("non_striker"),
@@ -149,19 +190,32 @@ def explode_deliveries(matches: DataFrame) -> DataFrame:
         noballs.alias("noballs"),
         F.coalesce(F.col("d.extras.byes"), F.lit(0)).alias("byes"),
         F.coalesce(F.col("d.extras.legbyes"), F.lit(0)).alias("legbyes"),
+        F.coalesce(F.col("d.extras.penalty"), F.lit(0)).alias("penalty"),
         ((wides == 0) & (noballs == 0)).alias("is_legal"),
+        (wides == 0).alias("is_faced"),                                      # a no-ball counts as faced, a wide doesn't
+        (F.col("d.runs.batter") + wides + noballs).alias("runs_conceded"),   # byes and leg byes aren't the bowler's
+        n_wickets.alias("wickets"),
         (n_wickets > 0).alias("is_wicket"),
         first_wicket.getField("kind").alias("wicket_kind"),
         first_wicket.getField("player_out").alias("player_out"),
         F.try_element_at("registry", first_wicket.getField("player_out")).alias("player_out_id"),
-        ((F.col("d.runs.batter") == 4) & ~F.coalesce(F.col("d.runs.non_boundary"), F.lit(False))).alias("is_four"),
-        (F.col("d.runs.batter") == 6).alias("is_six"),
+        *(((F.col("d.runs.batter") == runs) & ~F.coalesce(F.col("d.runs.non_boundary"), F.lit(False))).alias(name)
+          for runs, name in ((4, "is_four"), (6, "is_six"))),
     )
     seq = Window.partitionBy("match_id", "innings_no").orderBy("over_no", "ball_idx")
+    in_over = (Window.partitionBy("match_id", "innings_no", "over_no").orderBy("ball_idx")
+               .rowsBetween(Window.unboundedPreceding, Window.currentRow))
+    # penalty runs from before or after the innings go on its first or last ball, so that the scores add up
+    penalty = (F.when(F.lag("ball_idx").over(seq).isNull(), F.col("penalty_before")).otherwise(0)
+               + F.when(F.lead("ball_idx").over(seq).isNull(), F.col("penalty_after")).otherwise(0))
     return (
-        balls.withColumn("delivery_no", F.row_number().over(seq))
-        .withColumn("legal_ball_no", F.sum(F.col("is_legal").cast("int")).over(
-            seq.rowsBetween(Window.unboundedPreceding, Window.currentRow)))
+        balls.withColumn("_penalty", penalty)
+        .withColumns({c: F.col(c) + F.col("_penalty") for c in ("penalty", "runs_extras", "runs_total")})
+        .drop("_penalty", "penalty_before", "penalty_after")
+        .withColumn("delivery_no", F.row_number().over(seq))
+        # as the scoreboard counts: an over is six balls, also when the umpire miscounts to five or seven
+        .withColumn("legal_ball_no", F.col("over_no") * F.col("balls_per_over") + F.least(
+            F.sum(F.col("is_legal").cast("int")).over(in_over), F.col("balls_per_over")))
         .withColumn("phase", F.when(F.col("over_no") < 6, "powerplay")
                     .when(F.col("over_no") < 15, "middle").otherwise("death"))
         .withColumn("bowler_wicket", F.col("is_wicket")

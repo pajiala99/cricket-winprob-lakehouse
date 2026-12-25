@@ -38,6 +38,7 @@ INNINGS = _struct(
     overs=ArrayType(OVER),
     target=_struct(overs=DoubleType(), runs=IntegerType()),
     super_over=BooleanType(),
+    penalty_runs=_struct(pre=IntegerType(), post=IntegerType()),   # given before or after the innings, on no ball
     declared=BooleanType(),
     forfeited=BooleanType(),
 )
@@ -54,6 +55,7 @@ INFO = _struct(
         result=StringType(),
         method=StringType(),
         eliminator=StringType(),
+        bowl_out=StringType(),
     ),
     overs=IntegerType(),
     player_of_match=ArrayType(StringType()),
@@ -93,9 +95,11 @@ BALL_EVENT = _struct(
     runs_extras=IntegerType(),
     runs_total=IntegerType(),
     is_legal=BooleanType(),
+    wickets=IntegerType(),
     is_wicket=BooleanType(),
     wicket_kind=StringType(),
     player_out=StringType(),
+    scheduled_overs=IntegerType(),
     target_runs=IntegerType(),
     target_overs=DoubleType(),
 )

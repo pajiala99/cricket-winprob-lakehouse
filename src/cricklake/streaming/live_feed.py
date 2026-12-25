@@ -98,9 +98,11 @@ def to_events(match: dict, match_id: str, league: str, season_year: int, gender:
                     "runs_extras": d["runs"]["extras"],
                     "runs_total": d["runs"]["total"],
                     "is_legal": not ("wides" in extras or "noballs" in extras),
+                    "wickets": len(d.get("wickets") or []),
                     "is_wicket": bool(wicket),
                     "wicket_kind": wicket.get("kind"),
                     "player_out": wicket.get("player_out"),
+                    "scheduled_overs": 20,
                     "target_runs": target.get("runs"),
                     "target_overs": target.get("overs"),
                 })
@@ -132,7 +134,7 @@ def replayed_match(match_ref: str) -> tuple[str, list[dict], str]:
 
     cfg = get_settings()
     matches = DeltaTable(cfg.table("silver", "matches")).to_pandas(
-        columns=["match_id", "match_date", "stage", "event_name", "season_year", "winner", "match_type"])
+        columns=["match_id", "match_date", "stage", "event_name", "winner", "match_type", "scheduled_overs"])
     if match_ref == "latest-final":
         finals = matches[(matches.stage == "Final") & matches.match_type.isin(["T20", "IT20"])]
         if finals.empty:
@@ -144,15 +146,16 @@ def replayed_match(match_ref: str) -> tuple[str, list[dict], str]:
     balls = (DeltaTable(cfg.table("silver", "deliveries")).to_pyarrow_dataset()
              .to_table(filter=ds.field("match_id") == match_ref).to_pandas())
     balls = balls[~balls.is_super_over & balls.innings_no.isin([1, 2])].sort_values(["innings_no", "delivery_no"])
+    m = info.iloc[0]
+    balls = balls.assign(scheduled_overs=int(m.scheduled_overs))
     stream_id = f"REPLAY-{match_ref}-{datetime.now(UTC):%H%M%S}"
     fields = ["event_name", "season_year", "gender", "venue", "innings_no", "batting_team", "bowling_team", "over_no",
-              "delivery_no", "batter", "bowler", "runs_batter", "runs_extras", "runs_total", "is_legal", "is_wicket",
-              "wicket_kind", "player_out", "target_runs", "target_overs"]
+              "delivery_no", "batter", "bowler", "runs_batter", "runs_extras", "runs_total", "is_legal", "wickets",
+              "is_wicket", "wicket_kind", "player_out", "scheduled_overs", "target_runs", "target_overs"]
     events = [{"event_id": f"{stream_id}-{int(r['innings_no'])}-{int(r['delivery_no'])}", "match_id": stream_id,
                **{f: _clean(r[f]) for f in fields}} for r in balls.to_dict("records")]
-    m = info.iloc[0]
-    return stream_id, events, (f"replay of {m.event_name} {m.season_year} {m.stage or ''} "
-                               f"{balls.batting_team.iloc[0]} vs {balls.bowling_team.iloc[0]} (won by {m.winner})")
+    return stream_id, events, (f"replay of {balls.batting_team.iloc[0]} vs {balls.bowling_team.iloc[0]}, {m.event_name}"
+                               f"{f' {m.stage}' if m.stage else ''}, {m.match_date} (won by {m.winner})")
 
 
 def main(argv=None) -> None:

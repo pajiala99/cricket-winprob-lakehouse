@@ -1,5 +1,6 @@
-# One name per ground and per competition. Cricsheet records many of them under several names: sponsors change, a suburb or
-# an island is added, a stadium is renamed. Without this, a ground's history is split and its usual score is wrong.
+# One name per ground, competition and season. Cricsheet records many of them under several names: sponsors change, a
+# suburb or an island is added, a stadium is renamed. Without this, a ground's history is split and its usual score is
+# wrong.
 #
 # Each line is the name used here, then the other names it goes by. Only names that certainly mean the same ground are
 # listed. A stadium rebuilt from scratch (Motera, now the Narendra Modi Stadium) stays separate, because the scores made on
@@ -77,3 +78,9 @@ competitions:
   ICC Men's T20 World Cup: [ICC World Twenty20, World T20]
   ICC Women's T20 World Cup: [ICC Women's World Twenty20, Women's World T20]
   Women's Asia Cup: [Women's Twenty20 Asia Cup]
+
+# The source files a match under the season it was played in. That tears apart a tournament that stopped for months, as the
+# Pakistan Super League did in 2020 and 2021, and puts the end of one and the start of the next in the same season.
+seasons:
+  - {competition: Pakistan Super League, from: 2020-02-20, to: 2020-11-17, season: "2020"}
+  - {competition: Pakistan Super League, from: 2021-02-20, to: 2021-06-24, season: "2021"}

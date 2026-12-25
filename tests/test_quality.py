@@ -38,12 +38,12 @@ def test_warnings_and_tolerances_do_not_block(spark, dq_lake):
 def test_match_state_rolling_window_and_json_roundtrip():
     state = MatchState()
     for n in range(1, 41):
-        totals = state.apply({"innings_no": 1, "delivery_no": n, "runs_total": 1, "is_wicket": n % 10 == 0,
-                              "is_legal": True})
+        totals = state.apply({"innings_no": 1, "over_no": (n - 1) // 6, "delivery_no": n, "runs_total": 1,
+                              "wickets": int(n % 10 == 0), "is_legal": True})
     assert totals == {"cum_runs": 40, "cum_wickets": 4, "legal_balls": 40, "runs_last_30": 30, "wickets_last_30": 3}
     restored = MatchState.from_json(state.to_json())
     assert restored.first_innings_total == 40
-    assert restored.apply({"innings_no": 1, "delivery_no": 40, "runs_total": 6, "is_wicket": False,
+    assert restored.apply({"innings_no": 1, "over_no": 6, "delivery_no": 40, "runs_total": 6, "wickets": 0,
                            "is_legal": True}) is None
 
 

@@ -8,27 +8,34 @@ excitement = ui.table("gold", "match_excitement")
 competition, season = ui.pick_season(excitement)
 
 standings = ui.table("gold", "team_standings")
-standings = standings[(standings.event_name == competition) & (standings.season_year == season)].sort_values("position")
-with ui.card("points", f"{competition}, {season}",
-             "Counted from ball-by-ball records, so it can differ by a match from the official table: one abandoned "
-             "before the first ball is missing, and one stopped and replayed later counts twice."):
+standings = standings[(standings.event_name == competition) & (standings.season == season)]
+standings = standings.sort_values(["group_name", "position"])
+groups = ["group_name"] if standings.group_name.any() else []
+rules = "Two points for a win, one for a tie or no result. Level on points, more wins come first, then net run rate."
+if not ui.is_simulated():
+    rules += (" The official table can differ: a match abandoned before the first ball has no file, one replayed later "
+              "has two, Cricsheet [leaves out](https://cricsheet.org/withheld-matches) Afghanistan's men, and some "
+              "leagues gave points their own way, like the Big Bash in 2020/21 and 2021/22.")
+with ui.card("points", f"{competition}, {season}", rules):
     ui.show_table(
         standings.assign(team=standings.team + standings.is_champion.map({True: " (champions)", False: ""}))[
-            ["position", "team", "played", "won", "lost", "no_result", "points", "net_run_rate"]],
-        {"position": st.column_config.NumberColumn("Place", width="small"), "team": "Team", "played": "Played",
-         "won": "Won", "lost": "Lost", "no_result": "No result", "points": "Points",
-         "net_run_rate": ui.number("Net run rate", 2, signed=True)})
+            [*groups, "position", "team", "played", "won", "lost", "tied", "no_result", "points", "net_run_rate"]],
+        {"group_name": st.column_config.TextColumn("Group", width="small"),
+         "position": st.column_config.NumberColumn("Place", width="small"), "team": "Team", "played": "Played",
+         "won": "Won", "lost": "Lost", "tied": "Tied", "no_result": "No result", "points": "Points",
+         "net_run_rate": ui.number("Net run rate", 3, signed=True)})
 
 scoring = ui.table("gold", "season_scoring")
-scoring = scoring[(scoring.event_name == competition) & (scoring.matches >= 10)].sort_values("season_year")
+scoring = scoring[(scoring.event_name == competition) & (scoring.matches >= 10)].sort_values("season")
 if len(scoring) >= 3:       # one or two seasons are not a trend
+    years = dict(type="category", nticks=6, tickangle=0)       # names, because some seasons are "2011/12"
     left, right = st.columns(2)
     with left, ui.card("scores", "Average first-innings score", "Runs, in seasons with ten matches or more."):
-        fig = ui.line(scoring.season_year, scoring.avg_first_innings, hovertemplate="%{x}: %{y:.0f} runs<extra></extra>")
-        ui.show(ui.lay_out(ui.go.Figure(fig), height=280))
+        fig = ui.line(scoring.season, scoring.avg_first_innings, hovertemplate="%{x}: %{y:.0f} runs<extra></extra>")
+        ui.show(ui.lay_out(ui.go.Figure(fig), height=280).update_xaxes(**years))
     with right, ui.card("chases", "Matches won by the side batting second", "In seasons with ten matches or more."):
-        fig = ui.line(scoring.season_year, scoring.chase_win_pct, hovertemplate="%{x}: %{y:.0f}%<extra></extra>")
-        fig = ui.lay_out(ui.go.Figure(fig), height=280)
+        fig = ui.line(scoring.season, scoring.chase_win_pct, hovertemplate="%{x}: %{y:.0f}%<extra></extra>")
+        fig = ui.lay_out(ui.go.Figure(fig), height=280).update_xaxes(**years)
         fig.add_hline(y=50, line_width=1, line_color=ui.FAINT, layer="below")
         fig.update_yaxes(ticksuffix="%")
         ui.show(fig)

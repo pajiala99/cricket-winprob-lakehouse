@@ -8,6 +8,7 @@ DataQualityError so the orchestrator stops before bad data reaches the next laye
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,7 +43,8 @@ SILVER_CHECKS = [
     Check("result_type_accepted", "silver.matches", "expect",
           "result_type IN ('win', 'tie', 'no result', 'draw')"),
     Check("deliveries_pk_unique", "silver.deliveries", "unique", "match_id, innings_no, delivery_no"),
-    Check("runs_add_up", "silver.deliveries", "expect", "runs_total = runs_batter + runs_extras"),
+    Check("runs_add_up", "silver.deliveries", "expect",
+          "runs_total = runs_batter + runs_extras AND runs_extras = wides + noballs + byes + legbyes + penalty"),
     Check("batter_runs_plausible", "silver.deliveries", "expect", "runs_batter BETWEEN 0 AND 6",
           severity="warn", tolerance=0.0005),
     Check("players_resolved_in_registry", "silver.deliveries", "expect",
@@ -70,12 +72,19 @@ GOLD_CHECKS = [
     Check("label_present_for_decided", "gold.ball_state", "expect",
           "batting_team_won IN (0, 1) OR winner IS NULL OR result_type IN ('no result', 'draw')"),
     Check("win_prob_is_probability", "gold.win_probability", "expect", "win_prob BETWEEN 0 AND 1"),
+    # The last forecast is the result, and the score at that ball gives the margin in the record books. This is what shows
+    # a batter who retired hurt counted as out, or penalty runs left out. A few source files don't add up themselves.
     Check("wp_series_ends_at_result", "gold.win_probability", "sql", """
-        SELECT count_if(final_wp NOT IN (0.0, 0.5, 1.0)), count(*) FROM (
-          SELECT match_id, max_by(win_prob, delivery_no) AS final_wp, max(result_type) AS result_type
-          FROM gold_win_probability WHERE innings_no = 2 GROUP BY match_id)
-        WHERE result_type <> 'no result'""", severity="warn", tolerance=0.02),
-    Check("player_impact_pk_unique", "gold.player_impact", "unique", "player_id, event_name, season_year"),
+        SELECT count_if(NOT coalesce(CASE
+                 WHEN m.result_type = 'tie' THEN last.win_prob = 0.5 AND last.cum_runs = last.target - 1
+                 WHEN m.win_by_wickets IS NOT NULL
+                   THEN last.win_prob = 1 AND last.cum_runs >= last.target AND 10 - last.cum_wickets = m.win_by_wickets
+                 ELSE last.win_prob = 0 AND last.target - 1 - last.cum_runs = m.win_by_runs END, false)), count(*)
+        FROM (SELECT match_id, max_by(struct(win_prob, cum_runs, cum_wickets, target), delivery_no) AS last
+              FROM gold_win_probability WHERE innings_no = 2 GROUP BY match_id) w
+        JOIN silver_matches m ON m.match_id = w.match_id
+        WHERE m.result_type IN ('win', 'tie') AND m.method IS NULL""", severity="warn", tolerance=0.001),
+    Check("player_impact_pk_unique", "gold.player_impact", "unique", "player_id, event_name, season"),
 ]
 
 
@@ -114,6 +123,8 @@ def run_checks(spark: SparkSession, checks: list[Check], suite: str) -> list[dic
     for c in checks:
         if c.kind == "foreign_key":
             tables.add(".".join(c.expr.split("->")[1].strip().split(".")[:2]))
+        elif c.kind == "sql":
+            tables |= {f"{layer}.{name}" for layer, name in re.findall(r"\b(silver|gold)_(\w+)", c.expr)}
     _register(spark, tables)
 
     run_id, checked_at = uuid.uuid4().hex[:12], datetime.now(UTC)

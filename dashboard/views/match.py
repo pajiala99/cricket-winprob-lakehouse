@@ -13,7 +13,7 @@ with st.container(key="guide"):
                 "dramatic to the most one-sided.")
 
 competition, season = ui.pick_season(excitement)
-pool = excitement[(excitement.event_name == competition) & (excitement.season_year == season)]
+pool = excitement[(excitement.event_name == competition) & (excitement.season == season)]
 pool = pool.sort_values("excitement_index", ascending=False).set_index("match_id")
 
 

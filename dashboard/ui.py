@@ -110,7 +110,7 @@ def facts(name: str, items: Iterable[tuple], widths: list[float] | None = None) 
             column.metric(label, value, help=note[0] if note else None)
 
 
-def pick_season(excitement: pd.DataFrame) -> tuple[str, int]:
+def pick_season(excitement: pd.DataFrame) -> tuple[str, str]:
     """Competition and season pickers. The choice is kept when the reader moves to another page."""
     counts = excitement.event_name.value_counts()
     names = list(counts.index)
@@ -118,7 +118,7 @@ def pick_season(excitement: pd.DataFrame) -> tuple[str, int]:
     left, right = st.columns([2, 1])
     competition = left.selectbox("Competition", names, index=names.index(kept) if kept in names else 0,
                                  format_func=lambda n: f"{n} ({counts[n]:,} match{'es' if counts[n] != 1 else ''})")
-    per_season = excitement[excitement.event_name == competition].season_year.value_counts().sort_index(ascending=False)
+    per_season = excitement[excitement.event_name == competition].season.value_counts().sort_index(ascending=False)
     seasons = list(per_season.index)
     kept = st.session_state.get("season")
     # a season that has only just begun makes a poor first page, so open on the latest one with ten matches

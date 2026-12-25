@@ -7,7 +7,7 @@ import ui
 ui.head("Player impact", "Who won matches, measured by how far each ball moved their side's chance of winning.")
 competition, season = ui.pick_season(ui.table("gold", "match_excitement"))
 impact = ui.table("gold", "player_impact")
-impact = impact[(impact.event_name == competition) & (impact.season_year == season)]
+impact = impact[(impact.event_name == competition) & (impact.season == season)]
 
 
 def ranking(name: str, title: str, text: str, column: str) -> None:

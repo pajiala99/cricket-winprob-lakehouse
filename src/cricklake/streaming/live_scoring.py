@@ -36,7 +36,7 @@ log = logging.getLogger("cricklake.live_scoring")
 
 PASSTHROUGH = ["match_id", "event_name", "season_year", "gender", "venue", "innings_no", "delivery_no", "over_no",
                "batting_team", "bowling_team", "batter", "bowler", "runs_total", "is_wicket", "wicket_kind",
-               "event_ts", "target_runs", "target_overs"]
+               "event_ts", "scheduled_overs", "target_runs", "target_overs"]
 TOTALS = ["cum_runs", "cum_wickets", "legal_balls", "runs_last_30", "wickets_last_30"]
 _types = {f.name: f.dataType for f in BALL_EVENT.fields}
 RUNNING = StructType(
@@ -88,7 +88,6 @@ class LiveScorer:
 
     def score_batch(self, batch: DataFrame, batch_id: int) -> None:
         enriched = (batch.join(F.broadcast(self.par), ["venue", "gender"], "left")
-                    .withColumn("scheduled_overs", F.lit(20))
                     .withColumn("winner", F.lit(None).cast("string"))
                     .withColumn("result_type", F.lit(None).cast("string")))
         scored = score(self.model, add_state_features(enriched))
